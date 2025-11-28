@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Caption Renderer</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            background: transparent;
+            overflow: hidden;
+            width: 1920px;
+            height: 1080px;
+            position: relative;
+        }
+        
+        .animated-captions {
+            position: absolute;
+            left: 50%;
+            bottom: 50px;
+            transform: translateX(-50%);
+            width: 100%;
+            max-width: 900px;
+            z-index: 20;
+            padding: 0 20px;
+            pointer-events: none;
+        }
+        
+        .caption-container {
+            position: relative;
+            display: grid;
+            place-items: center;
+            min-height: 80px;
+        }
+        
+        .current-words {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 20px;
+            z-index: 2;
+        }
+        
+        .caption-word {
+            display: inline-block;
+            font-size: 48px;
+            font-weight: 700;
+            color: rgba(255,255,255,0.4);
+            text-shadow: 2px 2px 8px rgba(0,0,0,0.8);
+            transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+            white-space: nowrap;
+            line-height: 1.2;
+        }
+        
+        .caption-word.active,
+        .caption-word.highlighted {
+            color: #ffffff;
+            transform: scale(1.1);
+            text-shadow:
+                0 0 20px rgba(0, 0, 0, 0.2),
+                2px 2px 8px rgba(0, 0, 0, 0.6);
+        }
+        
+        .highlight-slider {
+            position: absolute;
+            background: rgba(244,176,0,.85);
+            border: 2px solid rgba(244,176,0,.85);
+            border-radius: 8px;
+            z-index: 1;
+            will-change: left, width, height, top, opacity;
+            transition:
+                left 0.12s linear,
+                width 0.12s linear,
+                height 0.12s linear,
+                top 0.12s linear,
+                opacity 0.08s linear;
+            box-shadow: 0 0 10px rgba(0, 0, 0, 0.25);
+        }
+        
+        @media (max-width: 768px) {
+            .animated-captions {
+                bottom: 100px;
+                padding: 0 15px;
+            }
+            .caption-word {
+                font-size: 36px;
+            }
+            .current-words {
+                gap: 15px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <div class="animated-captions">
+            <div class="caption-container" ref="containerRef">
+                <div class="current-words" ref="wordsRef">
+                    <span
+                        v-for="(word, wordIndex) in currentWords"
+                        :key="wordIndex"
+                        class="caption-word"
+                        :class="{
+                            active: wordIndex === visibleWordIndex,
+                            highlighted: wordIndex === visibleWordIndex,
+                        }"
+                    >
+                        {{ word.text }}
+                    </span>
+                </div>
+                <div class="highlight-slider" :style="highlightStyle"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const { createApp, ref, computed, nextTick } = Vue;
+        
+        // Get data from URL parameters or window
+        const urlParams = new URLSearchParams(window.location.search);
+        const transcriptData = window.transcriptData || JSON.parse(urlParams.get('transcript') || '{}');
+        const settings = window.captionSettings || JSON.parse(urlParams.get('settings') || '{}');
+        const currentTime = parseFloat(urlParams.get('time') || '0');
+        
+        const app = createApp({
+            setup() {
+                const lines = ref([]);
+                const currentWords = ref([]);
+                const visibleWordIndex = ref(-1);
+                const highlightStyle = ref({ opacity: 0 });
+                const containerRef = ref(null);
+                const wordsRef = ref(null);
+                
+                // Parse transcript data into lines
+                function parseTranscribeCharChunks(json) {
+                    const segments = json?.segments || [];
+                    const out = [];
+                    let buf = [];
+                    let bufStart = null;
+                    let charTotal = 0;
+                    
+                    const maxCharsPerGroup = settings.maxCharsPerGroup || 24;
+                    const maxLineSeconds = settings.maxLineSeconds || 6.0;
+                    const sentenceBreaks = settings.sentenceBreaks !== false;
+                    
+                    const flush = () => {
+                        if (!buf.length || bufStart == null) return;
+                        const last = buf[buf.length - 1];
+                        out.push({ start: bufStart, end: last.end, words: buf });
+                        buf = [];
+                        bufStart = null;
+                        charTotal = 0;
+                    };
+                    
+                    for (const segment of segments) {
+                        if (!segment.words || !Array.isArray(segment.words)) continue;
+                        
+                        for (const wordItem of segment.words) {
+                            const wordText = wordItem.word || '';
+                            const start = wordItem.start;
+                            const end = wordItem.end;
+                            
+                            if (!wordText || start == null || end == null) continue;
+                            
+                            const raw = wordText.trim();
+                            if (!raw) continue;
+                            
+                            const cap = Math.max(4, maxCharsPerGroup);
+                            const addChars = (charTotal > 0 ? 1 : 0) + raw.length;
+                            
+                            if (charTotal > 0 && charTotal + addChars > cap) {
+                                flush();
+                            }
+                            
+                            if (!buf.length) bufStart = start;
+                            buf.push({ text: raw, start, end });
+                            charTotal += addChars;
+                            
+                            if (sentenceBreaks && /[.?!]$/.test(raw)) {
+                                flush();
+                            }
+                            
+                            if (bufStart != null && end - bufStart > maxLineSeconds) {
+                                flush();
+                            }
+                        }
+                    }
+                    
+                    flush();
+                    return out;
+                }
+                
+                // Update captions for a specific time
+                function updateCaptions(t) {
+                    const L = lines.value;
+                    if (!L.length) return;
+                    
+                    let li = L.findIndex((l) => t >= l.start && t <= l.end);
+                    if (li === -1) {
+                        let nearest = -1, best = Infinity;
+                        for (let i = 0; i < L.length; i++) {
+                            const l = L[i];
+                            const d = t < l.start ? l.start - t : t - l.end;
+                            if (d < best) {
+                                best = d;
+                                nearest = i;
+                            }
+                        }
+                        if (nearest === -1) {
+                            currentWords.value = [];
+                            visibleWordIndex.value = -1;
+                            highlightStyle.value = { opacity: 0 };
+                            return;
+                        }
+                        li = nearest;
+                    }
+                    
+                    const words = L[li].words;
+                    if (!words.length) return;
+                    
+                    let wi = words.findIndex((w) => t >= w.start && t <= w.end);
+                    if (wi === -1) {
+                        let nearestW = 0, bestW = Infinity;
+                        for (let i = 0; i < words.length; i++) {
+                            const w = words[i];
+                            const d = t < w.start ? w.start - t : t - w.end;
+                            if (d < bestW) {
+                                bestW = d;
+                                nearestW = i;
+                            }
+                        }
+                        wi = nearestW;
+                    }
+                    
+                    currentWords.value = words;
+                    visibleWordIndex.value = wi;
+                    updateHighlightPosition(wi);
+                }
+                
+                // Update highlight position
+                function updateHighlightPosition(visibleIndex) {
+                    if (visibleIndex < 0 || visibleIndex >= currentWords.value.length) {
+                        highlightStyle.value = { opacity: 0 };
+                        return;
+                    }
+                    nextTick(() => {
+                        const container = containerRef.value;
+                        const wordsWrap = wordsRef.value;
+                        if (!container || !wordsWrap) return;
+                        
+                        const words = wordsWrap.querySelectorAll('.caption-word');
+                        if (visibleIndex >= words.length) return;
+                        
+                        const target = words[visibleIndex];
+                        if (!target) return;
+                        const cRect = container.getBoundingClientRect();
+                        const wRect = target.getBoundingClientRect();
+                        
+                        const BASE_PAD_X = 6;
+                        const BASE_PAD_Y = 4;
+                        const padX = BASE_PAD_X;
+                        const padY = BASE_PAD_Y;
+                        
+                        const left = wRect.left - cRect.left - padX;
+                        const top = wRect.top - cRect.top + wRect.height / 2;
+                        
+                        const bubbleColor = settings.bubbleColor || 'rgba(244,176,0,.85)';
+                        
+                        highlightStyle.value = {
+                            left: `${left}px`,
+                            top: `${top}px`,
+                            width: `${wRect.width + padX * 2}px`,
+                            height: `${wRect.height + padY * 2}px`,
+                            opacity: 1,
+                            transform: 'translateY(-50%)',
+                            background: bubbleColor,
+                            borderColor: bubbleColor,
+                        };
+                    });
+                }
+                
+                // Apply settings to CSS
+                const bubbleColor = settings.bubbleColor || 'rgba(244,176,0,.85)';
+                const textColorActive = settings.textColorActive || '#ffffff';
+                const textColorIdle = settings.textColorIdle || 'rgba(255,255,255,0.4)';
+                const bottomOffset = typeof settings.bottomOffset === 'number' ? settings.bottomOffset : 50;
+                
+                // Parse and initialize
+                lines.value = parseTranscribeCharChunks(transcriptData);
+                
+                // Update for current time
+                if (currentTime > 0) {
+                    updateCaptions(currentTime);
+                }
+                
+                // Expose update function globally for Playwright
+                window.updateCaptionTime = (time) => {
+                    updateCaptions(time);
+                    // Wait for transitions
+                    return new Promise(resolve => setTimeout(resolve, 300));
+                };
+                
+                // Apply DOM-dependent styles after mount
+                nextTick(() => {
+                    // Update CSS variables
+                    document.documentElement.style.setProperty('--bubble-color', bubbleColor);
+                    document.documentElement.style.setProperty('--text-color-active', textColorActive);
+                    document.documentElement.style.setProperty('--text-color-idle', textColorIdle);
+                    
+                    // Update bottom offset
+                    const captionsEl = document.querySelector('.animated-captions');
+                    if (captionsEl) {
+                        captionsEl.style.bottom = `${bottomOffset}px`;
+                    }
+                });
+                
+                return {
+                    currentWords,
+                    visibleWordIndex,
+                    highlightStyle,
+                    containerRef,
+                    wordsRef,
+                };
+            }
+        });
+        
+        app.mount('#app');
+    </script>
+</body>
+</html>
+

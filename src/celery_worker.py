@@ -1,8 +1,10 @@
 import os
 import json
+import asyncio
 from celery import Celery
 from dotenv import load_dotenv
 from supabase import create_client, Client
+from src.services.video_renderer import VideoRenderer
 
 # Load environment variables
 load_dotenv()
@@ -77,7 +79,7 @@ def update_job_on_completion(job_id: str, transcription_data: dict, status: str 
             # Upload to transcriptions bucket
             # Convert JSON string to raw bytes (Supabase Python client expects bytes, not BytesIO)
             json_bytes = json_content.encode('utf-8')
-            
+
             # Upload with application/json content type (now supported in transcriptions bucket)
             upload_response = supabase_client.storage.from_("transcriptions").upload(
                 path=json_storage_path,
@@ -176,7 +178,7 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
         clean_path = storage_path.strip().lstrip('/').rstrip('/')
         print(f"DEBUG: Downloading from bucket 'videos' path '{clean_path}'")
         print(f"DEBUG: Original storage_path was: '{storage_path}'")
-        
+
         try:
             # Download using the clean path
             # The Supabase Python client download method expects just the path, not a URL
@@ -264,14 +266,14 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
 
         model = whisperx.load_model(
             WHISPER_MODEL, device, compute_type=compute_type)
-        
+
         self.update_state(state='PROGRESS', meta={
                           'step': 'Transcribing audio', 'progress': 30})
         print("Starting transcription...")
 
         result = model.transcribe(
             audio, language=language, batch_size=16 if device == "cuda" else 8)
-        
+
         # Update progress after transcription completes
         self.update_state(state='PROGRESS', meta={
                           'step': 'Transcription complete', 'progress': 50})
@@ -294,7 +296,7 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
 
         model_a, metadata = whisperx.load_align_model(
             language_code=language_code, device=device)
-        
+
         self.update_state(state='PROGRESS', meta={
                           'step': 'Aligning timestamps', 'progress': 60})
         print("Aligning timestamps...")
@@ -302,7 +304,7 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
         result = whisperx.align(
             result["segments"], model_a, metadata, audio, device)
         print("✓ Timestamps aligned")
-        
+
         # Update progress after alignment completes
         self.update_state(state='PROGRESS', meta={
                           'step': 'Timestamps aligned', 'progress': 70})
@@ -351,7 +353,8 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
         }
 
         # Update database with transcription result
-        update_job_on_completion(job_id, result_data, status="transcribed", organization_id=organization_id)
+        update_job_on_completion(
+            job_id, result_data, status="transcribed", organization_id=organization_id)
 
         return result_data
 
@@ -378,7 +381,8 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
                 org_id = storage_path.split('/')[0]
         except Exception:
             pass
-        update_job_on_completion(job_id, error_result, status="failed", organization_id=org_id)
+        update_job_on_completion(job_id, error_result,
+                                 status="failed", organization_id=org_id)
 
         return error_result
 
@@ -386,3 +390,210 @@ def transcribe_video(self, storage_path: str, job_id: str, language: str = None)
         # Cleanup is handled in the exception handler
         # No temporary files to clean up since we process in memory
         pass
+
+
+@celery_app.task(name="export_video_with_captions", bind=True, soft_time_limit=3600, time_limit=3900)
+def export_video_with_captions(self, job_id: str, caption_settings: dict = None) -> dict:
+    """
+    Export video with rendered captions using Playwright and FFmpeg.
+
+    Args:
+        job_id: Job identifier for tracking
+        caption_settings: Optional caption styling settings (defaults to DB settings)
+
+    Returns:
+        dict: Export result with job_id, status, and output_video_url
+    """
+    try:
+        if not supabase_client:
+            raise Exception(
+                "Supabase client not initialized, cannot export video.")
+
+        # Step 1: Get job data from database
+        self.update_state(state='PROGRESS', meta={
+            'step': 'Loading job data', 'progress': 5})
+        print(f"Loading job data for {job_id}")
+
+        job_response = supabase_client.table("jobs").select(
+            "*").eq("id", job_id).single().execute()
+
+        if not job_response.data:
+            raise ValueError(f"Job {job_id} not found")
+
+        job_data = job_response.data
+        organization_id = job_data.get("organization_id")
+
+        if not organization_id:
+            raise ValueError(f"Job {job_id} missing organization_id")
+
+        # Step 2: Get video storage path
+        input_video = job_data.get("input_video")
+        if not input_video:
+            raise ValueError(f"Job {job_id} missing input_video")
+
+        # Extract path from input_video (could be dict with path/fullPath/full_path)
+        if isinstance(input_video, dict):
+            video_storage_path = input_video.get("path") or input_video.get(
+                "fullPath") or input_video.get("full_path")
+        elif isinstance(input_video, str):
+            video_storage_path = input_video
+        else:
+            raise ValueError(f"Invalid input_video format for job {job_id}")
+
+        if not video_storage_path:
+            raise ValueError(f"Could not extract video path from input_video")
+
+        # Ensure path doesn't have leading slash
+        video_storage_path = video_storage_path.lstrip('/')
+
+        # Step 3: Get transcription data
+        self.update_state(state='PROGRESS', meta={
+            'step': 'Loading transcription', 'progress': 10})
+        print(f"Loading transcription for {job_id}")
+
+        caption_json = job_data.get("caption_json")
+        if not caption_json:
+            raise ValueError(
+                f"Job {job_id} missing transcription (caption_json)")
+
+        # Extract transcription path
+        if isinstance(caption_json, dict):
+            transcript_path = caption_json.get("path") or caption_json.get(
+                "fullPath") or caption_json.get("full_path")
+        elif isinstance(caption_json, str):
+            transcript_path = caption_json
+        else:
+            raise ValueError(f"Invalid caption_json format for job {job_id}")
+
+        if not transcript_path:
+            raise ValueError(
+                f"Could not extract transcription path from caption_json")
+
+        # Ensure path doesn't have leading slash
+        transcript_path = transcript_path.lstrip('/')
+
+        # Download transcription JSON
+        transcript_data_bytes = supabase_client.storage.from_(
+            "transcriptions").download(transcript_path)
+        transcript_data = json.loads(transcript_data_bytes.decode('utf-8'))
+
+        # Step 4: Get caption settings (use provided or from DB, or defaults)
+        if caption_settings is None:
+            caption_settings = job_data.get("caption_settings") or {}
+
+        # Merge with defaults
+        default_settings = {
+            "bubbleColor": "rgba(244,176,0,.85)",
+            "textColorActive": "#ffffff",
+            "textColorIdle": "rgba(255,255,255,0.4)",
+            "textShadow": True,
+            "bounce": False,
+            "bottomOffset": 50,
+            "maxCharsPerGroup": 24,
+            "maxLineSeconds": 6.0,
+            "sentenceBreaks": True,
+        }
+        caption_settings = {**default_settings, **caption_settings}
+
+        # Step 5: Update job status to rendering
+        supabase_client.table("jobs").update({
+            "status": "rendering"
+        }).eq("id", job_id).execute()
+
+        # Step 6: Initialize video renderer
+        renderer = VideoRenderer(supabase_client)
+
+        # Step 7: Progress callback
+        def progress_callback(step: str, progress: int):
+            self.update_state(state='PROGRESS', meta={
+                'step': step, 'progress': progress})
+            print(f"Export progress: {step} ({progress}%)")
+
+        # Step 8: Render video
+        output_filename = f"{job_id}_exported.mp4"
+        output_storage_path = f"{organization_id}/{output_filename}"
+
+        # Run async render_video
+        # Create new event loop for this task (Celery tasks run in separate processes)
+        # In forked workers, the event loop might be closed, so we need to check and create a new one
+        loop = None
+        try:
+            loop = asyncio.get_event_loop()
+            # Check if loop is closed (happens in forked Celery workers)
+            if loop.is_closed():
+                loop = None
+        except RuntimeError:
+            loop = None
+
+        # Always create a new event loop if we don't have a valid one
+        if loop is None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        try:
+            output_path = loop.run_until_complete(
+                renderer.render_video(
+                    video_storage_path=video_storage_path,
+                    transcript_data=transcript_data,
+                    caption_settings=caption_settings,
+                    output_storage_path=output_storage_path,
+                    job_id=job_id,
+                    progress_callback=progress_callback,
+                )
+            )
+        finally:
+            # Clean up the loop we created
+            if not loop.is_running() and not loop.is_closed():
+                try:
+                    # Cancel all pending tasks
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    # Wait for tasks to complete cancellation
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(
+                            *pending, return_exceptions=True))
+                    loop.close()
+                except Exception as e:
+                    print(f"Warning: Failed to properly close event loop: {e}")
+
+        # Step 9: Update job with output video URL
+        # Get signed URL or construct path
+        output_video_url = output_path
+
+        update_data = {
+            "status": "completed",
+            "output_video_url": output_video_url,
+        }
+
+        supabase_client.table("jobs").update(
+            update_data).eq("id", job_id).execute()
+
+        print(f"✓ Export completed for job {job_id}")
+
+        return {
+            "job_id": job_id,
+            "status": "COMPLETED",
+            "output_video_url": output_video_url,
+            "message": "Video export completed successfully"
+        }
+
+    except Exception as e:
+        error_message = f"Export failed: {str(e)}"
+        print(f"ERROR: {error_message}")
+
+        # Update job status to failed
+        if supabase_client:
+            try:
+                supabase_client.table("jobs").update({
+                    "status": "failed"
+                }).eq("id", job_id).execute()
+            except Exception as update_error:
+                print(
+                    f"ERROR: Failed to update job status: {str(update_error)}")
+
+        return {
+            "job_id": job_id,
+            "status": "FAILED",
+            "message": error_message
+        }
