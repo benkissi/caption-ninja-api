@@ -4,6 +4,8 @@ services:
     build:
       context: ./rabbitmq
       dockerfile: Dockerfile
+      args:
+        RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:-SWQOKODSQALRPCLNMEQG43VXMUI2TVLBKNSM37CVLQDJVZW}
     container_name: caption-ninja-rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-customuser}

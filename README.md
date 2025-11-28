@@ -259,6 +259,7 @@ Edit `.env` with your configuration:
 # RabbitMQ Configuration
 RABBITMQ_USER=customuser
 RABBITMQ_PASS=custompassword
+RABBITMQ_ERLANG_COOKIE=your_random_cookie_here_change_in_production
 
 # Celery Configuration
 CELERY_BROKER_URL=amqp://customuser:custompassword@rabbitmq:5672//
@@ -277,6 +278,12 @@ SUPABASE_KEY=your_supabase_anon_key_here
 # API Configuration
 API_HOST=0.0.0.0
 API_PORT=8000
+```
+
+**Security Note:** For production, generate a strong random value for `RABBITMQ_ERLANG_COOKIE`:
+
+```bash
+openssl rand -base64 32
 ```
 
 ### 3. Choose Your Setup Method
