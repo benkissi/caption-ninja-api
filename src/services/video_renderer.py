@@ -6,7 +6,7 @@ import json
 import tempfile
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Callable
 from playwright.async_api import async_playwright, Page, Browser
 import asyncio
 
@@ -42,6 +42,7 @@ class VideoRenderer:
         video_width: int = 1920,
         video_height: int = 1080,
         fps: int = 30,
+        progress_callback: Optional[Callable[[str, int], None]] = None,
     ) -> str:
         """
         Generate a video of animated captions using Playwright screen recording.
@@ -61,6 +62,10 @@ class VideoRenderer:
         """
         temp_frames_dir = output_path.parent / "caption_frames"
         temp_frames_dir.mkdir(exist_ok=True)
+
+        # Report initial progress
+        if progress_callback:
+            progress_callback("Initializing caption renderer", 30)
 
         async with async_playwright() as p:
             # Ensure Playwright uses the correct browser path
@@ -154,9 +159,15 @@ class VideoRenderer:
 
                 # Progress reporting every 5%
                 if frame_idx % max(1, frame_count // 20) == 0:
-                    progress = int((frame_idx / frame_count) * 100)
+                    # Map frame progress from 30% to 50%
+                    frame_progress = int((frame_idx / frame_count) * 100)
+                    # Scale to 20% range (30-50%)
+                    overall_progress = 30 + int(frame_progress * 0.2)
+                    progress_msg = f"Recording captions: {frame_progress}% ({frame_idx}/{frame_count} frames)"
                     print(
-                        f"Caption recording progress: {progress}% ({frame_idx}/{frame_count} frames)")
+                        f"Caption recording progress: {frame_progress}% ({frame_idx}/{frame_count} frames)")
+                    if progress_callback:
+                        progress_callback(progress_msg, overall_progress)
 
             await browser.close()
 
@@ -310,14 +321,15 @@ class VideoRenderer:
                 video_width=video_width,
                 video_height=video_height,
                 fps=30,  # 30 FPS for smooth animations
+                progress_callback=progress_callback,
             )
 
             if progress_callback:
-                progress_callback("Caption video generated", 60)
+                progress_callback("Caption video generated", 50)
 
             # Step 4: Overlay caption video onto original video
             if progress_callback:
-                progress_callback("Compositing captions onto video", 70)
+                progress_callback("Compositing captions onto video", 60)
 
             output_video_path = temp_dir / "output_video.mp4"
 
@@ -365,6 +377,9 @@ class VideoRenderer:
             if process.returncode != 0:
                 error_msg = stderr.decode("utf-8", errors="ignore")
                 raise RuntimeError(f"FFmpeg failed: {error_msg}")
+
+            if progress_callback:
+                progress_callback("Video composition complete", 80)
 
             if progress_callback:
                 progress_callback("Uploading exported video", 90)
