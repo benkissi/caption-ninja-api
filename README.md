@@ -31,6 +31,7 @@ Caption Ninja API is a microservices-based video transcription platform that lev
 - **Real-time Monitoring**: Task progress tracking with Flower dashboard
 - **Versioned API**: Clean v1 API structure for future compatibility
 - **Docker Support**: Fully containerized with Docker Compose
+- **Optimized Video Rendering**: High-performance caption overlay using Playwright video recording and FFmpeg composition
 - **Health Checks**: Built-in health monitoring for all services
 - **Shared Storage**: Volume-based file sharing between API and workers
 
@@ -135,6 +136,8 @@ sequenceDiagram
     Celery Worker->>Redis: Update status: PROGRESS (75%)
 
     Celery Worker->>Redis: Store final result
+    Celery Worker->>Playwright: Record caption animation video
+    Celery Worker->>FFmpeg: Overlay caption video onto original
     Celery Worker->>Supabase: Update job status
     Celery Worker->>Celery Worker: Clean up file
 
@@ -159,36 +162,52 @@ caption-ninja-api/
 │   ├── routes/                   # API routes (versioned)
 │   │   └── v1/                   # Version 1 API
 │   │       ├── router.py         # Main v1 router
-│   │       ├── todos/            # Todo feature module
+│   │       ├── todos/            # Todo feature module (example)
 │   │       │   ├── controller.py # Route handlers
 │   │       │   ├── service.py    # Business logic
 │   │       │   └── models.py     # Database models
-│   │       └── transcription/    # Transcription feature module
-│   │           └── controller.py # Transcription endpoints
+│   │       ├── transcription/    # Transcription feature module
+│   │       │   └── controller.py # Transcription endpoints
+│   │       └── export/           # Video export feature module
+│   │           ├── __init__.py
+│   │           └── controller.py # Export endpoints (SSE streaming)
 │   │
-│   └── schemas/                  # Pydantic schemas
-│       ├── post.py               # Generic schemas
-│       └── transcription.py      # Transcription request/response
+│   ├── schemas/                  # Pydantic schemas
+│   │   ├── __init__.py
+│   │   ├── post.py               # Generic schemas
+│   │   ├── transcription.py      # Transcription request/response
+│   │   └── export.py             # Export request/response
+│   │
+│   └── services/                 # Business logic services
+│       ├── __init__.py
+│       ├── video_renderer.py     # Video rendering with Playwright + FFmpeg
+│       └── caption_template.html # Vue.js caption template
 │
 ├── rabbitmq/                     # RabbitMQ configuration
 │   └── Dockerfile                # Custom RabbitMQ image
 │
 ├── Dockerfile                    # API & Worker container image
 ├── docker-compose.yml            # Multi-container orchestration
-├── pyproject.toml                # Project dependencies (uv)
+├── pyproject.toml                # Project dependencies
 ├── uv.lock                       # Locked dependencies
 ├── main.py                       # Local development entry point
 ├── .env                          # Environment variables (gitignored)
 ├── .env.example                  # Example environment configuration
+├── .erlang.cookie                # RabbitMQ cookie
+├── .gitignore                    # Git ignore rules
 └── README.md                     # This file
 ```
 
 ### Key Directories
 
 - **`src/routes/v1/`**: All API endpoints are versioned under `/v1` for future compatibility
+  - **`transcription/`**: Video transcription with WhisperX
+  - **`export/`**: Video export with animated captions (with SSE streaming support)
+  - **`todos/`**: Example CRUD implementation
+- **`src/services/`**: Business logic services including video rendering
 - **`src/entities/`**: Database models and ORM definitions
 - **`src/schemas/`**: Request/response validation schemas using Pydantic
-- **`src/celery_worker.py`**: Contains all Celery task definitions including `transcribe_video`
+- **`src/celery_worker.py`**: Contains all Celery task definitions including `transcribe_video` and `export_video_with_captions`
 
 ## 📦 Prerequisites
 
@@ -377,6 +396,12 @@ celery -A src.celery_worker.celery_app flower
   3.  **Align**: Add word-level timestamps
   4.  **Diarize**: Identify speakers (optional, requires HuggingFace token)
 
+### 7. **Video Rendering Engine**
+
+- **Playwright**: Renders the Vue.js caption template and records it as a transparent video (MOV/PNG)
+- **FFmpeg**: Composites the caption video onto the original video with proper positioning and transparency
+- **Optimization**: Uses a single-pass overlay approach for maximum performance (minutes vs hours)
+
 ### 7. **Supabase (Database)**
 
 - Stores job metadata and status
@@ -395,6 +420,30 @@ http://localhost:8000
 
 - **Swagger UI**: http://localhost:8000/docs
 - **ReDoc**: http://localhost:8000/redoc
+
+### Caption Settings
+
+When exporting videos with captions, you can customize the appearance using the following settings:
+
+| Setting           | Type   | Default                 | Description                                    |
+| ----------------- | ------ | ----------------------- | ---------------------------------------------- |
+| `bubbleColor`     | string | `rgba(244,176,0,.85)`   | Background color of the caption bubble         |
+| `textColorActive` | string | `#ffffff`               | Color of the currently active/highlighted word |
+| `textColorIdle`   | string | `rgba(255,255,255,0.4)` | Color of inactive words                        |
+| `bottomOffset`    | number | `50`                    | Distance from bottom of video in pixels        |
+
+**Example:**
+
+```json
+{
+  "caption_settings": {
+    "bubbleColor": "rgba(0, 123, 255, 0.9)",
+    "textColorActive": "#FFD700",
+    "textColorIdle": "rgba(255, 215, 0, 0.3)",
+    "bottomOffset": 100
+  }
+}
+```
 
 ### Endpoints
 
@@ -491,6 +540,152 @@ curl "http://localhost:8000/v1/transcribe/status/550e8400-e29b-41d4-a716-4466554
 }
 ```
 
+#### 3. Start Video Export
+
+```http
+POST /v1/export/{job_id}
+```
+
+**Description:** Start video export with animated captions for a transcribed video.
+
+**Request:**
+
+- Content-Type: `application/json`
+- Body (optional):
+  ```json
+  {
+    "caption_settings": {
+      "bubbleColor": "rgba(244,176,0,.85)",
+      "textColorActive": "#ffffff",
+      "textColorIdle": "rgba(255,255,255,0.4)",
+      "bottomOffset": 50
+    }
+  }
+  ```
+
+**Example:**
+
+```bash
+# Start export with default settings
+curl -X POST "http://localhost:8000/v1/export/550e8400-e29b-41d4-a716-446655440000"
+
+# Start export with custom caption settings
+curl -X POST "http://localhost:8000/v1/export/550e8400-e29b-41d4-a716-446655440000" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "caption_settings": {
+      "bubbleColor": "rgba(0,123,255,.85)",
+      "bottomOffset": 100
+    }
+  }'
+```
+
+**Response:**
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "PENDING",
+  "message": "Export task started successfully"
+}
+```
+
+#### 4. Check Export Status
+
+```http
+GET /v1/export/status/{job_id}
+```
+
+**Example:**
+
+```bash
+curl "http://localhost:8000/v1/export/status/550e8400-e29b-41d4-a716-446655440000"
+```
+
+**Response (In Progress):**
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "PROGRESS",
+  "step": "Rendering video with captions",
+  "progress": 70
+}
+```
+
+**Response (Complete):**
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "SUCCESS",
+  "output_video_url": "https://your-supabase-url.co/storage/v1/object/public/exported-videos/...",
+  "progress": 100
+}
+```
+
+**Response (Failed):**
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "FAILED",
+  "error": "Export failed: SoftTimeLimitExceeded()"
+}
+```
+
+#### 5. Stream Export Progress (SSE)
+
+```http
+GET /v1/export/stream/{job_id}
+```
+
+**Description:** Stream real-time export progress updates using Server-Sent Events (SSE).
+
+**Example:**
+
+```bash
+curl -N "http://localhost:8000/v1/export/stream/550e8400-e29b-41d4-a716-446655440000"
+```
+
+**Response (Stream):**
+
+```
+event: progress
+data: {"job_id":"550e8400-e29b-41d4-a716-446655440000","status":"PROGRESS","progress":30,"step":"Generating caption video"}
+
+event: progress
+data: {"job_id":"550e8400-e29b-41d4-a716-446655440000","status":"PROGRESS","progress":70,"step":"Compositing captions onto video"}
+
+event: complete
+data: {"job_id":"550e8400-e29b-41d4-a716-446655440000","status":"SUCCESS","progress":100,"output_video_url":"https://..."}
+```
+
+**JavaScript Example:**
+
+```javascript
+const eventSource = new EventSource(
+  "http://localhost:8000/v1/export/stream/550e8400-e29b-41d4-a716-446655440000"
+);
+
+eventSource.addEventListener("progress", (event) => {
+  const data = JSON.parse(event.data);
+  console.log(`Progress: ${data.progress}% - ${data.step}`);
+});
+
+eventSource.addEventListener("complete", (event) => {
+  const data = JSON.parse(event.data);
+  console.log("Export complete!", data.output_video_url);
+  eventSource.close();
+});
+
+eventSource.addEventListener("error", (event) => {
+  const data = JSON.parse(event.data);
+  console.error("Export failed:", data.error);
+  eventSource.close();
+});
+```
+
 ## 🛠️ Development
 
 ### Development Mode
@@ -558,10 +753,10 @@ MONITOR
 
 ```yaml
 # Change API command from:
-command: uv run uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
+command: uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 
 # To:
-command: uv run uvicorn src.api:app --host 0.0.0.0 --port 8000
+command: uvicorn src.api:app --host 0.0.0.0 --port 8000
 ```
 
 3. **Start services:**
@@ -725,6 +920,17 @@ docker compose down -v
 docker compose up -d --build
 ```
 
+#### 7. Video Rendering Issues
+
+**Problem:** Captions not appearing or rendering fails
+
+**Solution:**
+
+- Ensure `PLAYWRIGHT_BROWSERS_PATH` is correctly set in Dockerfile
+- Check worker logs for "Vue loaded" and ".animated-captions element found" messages
+- Verify the intermediate `captions.mov` file is being generated with transparency
+- Ensure the worker has enough memory for Playwright and FFmpeg processes
+
 ### Getting Help
 
 - **Check logs first**: `docker compose logs -f`
@@ -740,8 +946,172 @@ This project is licensed under the GNU General Public License v3.0 - see the [LI
 
 ## 🤝 Contributing
 
-[Add contributing guidelines here]
+We welcome contributions to Caption Ninja API! Whether you're fixing bugs, adding features, or improving documentation, your help is appreciated.
+
+### How to Contribute
+
+1. **Clone the Repository**
+
+   ```bash
+   git clone https://github.com/yourusername/caption-ninja-api.git
+   cd caption-ninja-api
+   ```
+
+2. **Create a Feature Branch**
+
+   ```bash
+   git checkout -b feature/your-feature-name
+   # or
+   git checkout -b fix/your-bug-fix
+   ```
+
+3. **Set Up Development Environment**
+
+   ```bash
+   # Copy environment file
+   cp .env.example .env
+
+   # Install dependencies
+   pip install -e .
+
+   # Start services
+   docker compose up -d
+   ```
+
+4. **Make Your Changes**
+
+   - Write clean, readable code
+   - Follow existing code style and patterns
+   - Add tests for new features
+   - Update documentation as needed
+
+5. **Test Your Changes**
+
+   ```bash
+   # Run tests
+   pytest
+
+   # Check code formatting
+   black src/ --check
+   ruff check src/
+
+   # Test in Docker
+   docker compose up --build
+   ```
+
+6. **Commit Your Changes**
+
+   ```bash
+   git add .
+   git commit -m "feat: add new caption animation style"
+   # or
+   git commit -m "fix: resolve timeout issue in video rendering"
+   ```
+
+   **Commit Message Format:**
+
+   - `feat:` New feature
+   - `fix:` Bug fix
+   - `docs:` Documentation changes
+   - `style:` Code style changes (formatting, etc.)
+   - `refactor:` Code refactoring
+   - `test:` Adding or updating tests
+   - `chore:` Maintenance tasks
+
+7. **Push to Your Fork**
+
+   ```bash
+   git push origin feature/your-feature-name
+   ```
+
+8. **Submit a Pull Request**
+   - Go to the original repository on GitHub
+   - Click "New Pull Request"
+   - Select your fork and branch
+   - Fill in the PR template with:
+     - Description of changes
+     - Related issue number (if applicable)
+     - Screenshots/videos (if UI changes)
+     - Testing steps
+
+### Development Guidelines
+
+#### Code Style
+
+- Follow **PEP 8** for Python code
+- Use **type hints** for function parameters and return values
+- Write **docstrings** for classes and functions
+- Keep functions focused and small (single responsibility)
+- Use meaningful variable and function names
+
+#### Project Structure
+
+- Place new API endpoints in `src/routes/v1/`
+- Create new services in `src/services/`
+- Define schemas in `src/schemas/`
+- Add Celery tasks in `src/celery_worker.py`
+
+#### Testing
+
+- Write unit tests for new functions
+- Add integration tests for API endpoints
+- Ensure all tests pass before submitting PR
+- Aim for >80% code coverage
+
+#### Documentation
+
+- Update README.md for new features
+- Add docstrings to new functions
+- Update API examples if endpoints change
+- Add comments for complex logic
+
+### Reporting Issues
+
+Found a bug or have a feature request? Please open an issue:
+
+1. **Search Existing Issues**: Check if it's already reported
+2. **Use Issue Templates**: Fill in the provided template
+3. **Be Specific**: Include:
+   - Steps to reproduce
+   - Expected vs actual behavior
+   - Error messages and logs
+   - Environment details (OS, Docker version, etc.)
+   - Screenshots or videos if applicable
+
+### Code of Conduct
+
+- **Be respectful** and inclusive
+- **Be collaborative** and helpful
+- **Be patient** with newcomers
+- **Focus on constructive** feedback
+- **Respect differing** opinions and experiences
+
+### Getting Help
+
+- **Questions?** Open a [Discussion](https://github.com/yourusername/caption-ninja-api/discussions)
+- **Bugs?** Open an [Issue](https://github.com/yourusername/caption-ninja-api/issues)
+- **Want to chat?** Reach out on [LinkedIn](https://www.linkedin.com/in/benkissi/)
+
+### Recognition
+
+Contributors will be recognized in:
+
+- The README contributors section
+- GitHub's contributor graph
+- Release notes for significant contributions
+
+Thank you for contributing to Caption Ninja API! 🎉
+
+## 👥 Contributors
+
+This project exists thanks to all the people who contribute.
+
+<a href="https://github.com/benkissi">
+  <img src="https://github.com/benkissi.png" width="60px" alt="benkissi" style="border-radius: 50%;" />
+</a>
+
+- **[Ben Kissi](https://github.com/benkissi)** - Creator & Maintainer
 
 ## 📧 Contact
 
-[Add contact information here]
+[Linkedin - benkissi](https://www.linkedin.com/in/benkissi/)

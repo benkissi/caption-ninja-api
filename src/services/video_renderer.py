@@ -145,7 +145,8 @@ class VideoRenderer:
                 try:
                     await page.locator(".animated-captions").screenshot(
                         path=str(frame_path),
-                        type="png"
+                        type="png",
+                        omit_background=True
                     )
                 except Exception as e:
                     print(f"Warning: Failed to capture frame {frame_idx}: {e}")
@@ -294,7 +295,8 @@ class VideoRenderer:
             if progress_callback:
                 progress_callback("Generating caption video", 30)
 
-            caption_video_path = temp_dir / "captions.mp4"
+            # Use .mov extension for better alpha support with PNG codec
+            caption_video_path = temp_dir / "captions.mov"
 
             # Get video duration for caption generation
             # Default to 60s if not found
@@ -329,11 +331,12 @@ class VideoRenderer:
             ffmpeg_cmd = [
                 "ffmpeg",
                 "-i", str(input_video_path),  # Base video
-                # Caption video (PNG with alpha)
+                # Caption video (MOV with PNG alpha)
                 "-i", str(caption_video_path),
                 "-filter_complex",
-                # Use alpha_premultiply for proper transparency blending
-                f"[1:v]format=rgba,colorchannelmixer=aa=1[fg];[0:v][fg]overlay={overlay_position}:format=auto",
+                # Overlay at calculated position.
+                # format=auto ensures it handles the alpha channel correctly from the input
+                f"[0:v][1:v]overlay={overlay_position}:format=auto",
                 "-c:v", "libx264",
                 "-crf", "23",  # Good quality
                 "-preset", "medium",  # Faster encoding
