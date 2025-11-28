@@ -163,14 +163,14 @@ class VideoRenderer:
         print(f"Converting {frame_count} frames to video...")
         caption_video_path = str(output_path)
 
+        # Create video from frames with alpha channel support
+        # Use MOV container with PNG codec to preserve transparency
         ffmpeg_cmd = [
             "ffmpeg",
             "-framerate", str(fps),
             "-i", str(temp_frames_dir / "frame_%06d.png"),
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "faster",  # Fast preset for caption video
-            "-crf", "18",  # High quality
+            "-c:v", "png",  # PNG codec preserves alpha channel
+            "-pix_fmt", "rgba",  # RGBA for transparency
             "-t", str(video_duration),
             "-y",
             caption_video_path
@@ -319,13 +319,21 @@ class VideoRenderer:
 
             output_video_path = temp_dir / "output_video.mp4"
 
-            # Simple FFmpeg command: overlay one video on another
+            # Get bottom offset from settings (default 50px from bottom)
+            bottom_offset = caption_settings.get("bottomOffset", 50)
+
+            # Calculate overlay position: centered horizontally, offset from bottom
+            overlay_position = f"(W-w)/2:H-h-{bottom_offset}"
+
+            # FFmpeg command with proper transparency and positioning
             ffmpeg_cmd = [
                 "ffmpeg",
                 "-i", str(input_video_path),  # Base video
-                "-i", str(caption_video_path),  # Caption video
-                # Overlay captions at position 0,0
-                "-filter_complex", "[0:v][1:v]overlay=0:0",
+                # Caption video (PNG with alpha)
+                "-i", str(caption_video_path),
+                "-filter_complex",
+                # Use alpha_premultiply for proper transparency blending
+                f"[1:v]format=rgba,colorchannelmixer=aa=1[fg];[0:v][fg]overlay={overlay_position}:format=auto",
                 "-c:v", "libx264",
                 "-crf", "23",  # Good quality
                 "-preset", "medium",  # Faster encoding
@@ -334,6 +342,9 @@ class VideoRenderer:
                 "-y",  # Overwrite output file
                 str(output_video_path),
             ]
+
+            print(
+                f"Overlaying captions at bottom-center (offset: {bottom_offset}px)...")
 
             print(f"Starting FFmpeg composition with single caption video overlay...")
             print(f"Input video: {input_video_path}")
